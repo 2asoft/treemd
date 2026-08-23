@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Table columns measure visible labels instead of Markdown link destinations. Inline styles survive cell wrapping and selection.
+- Selections cover the full height of wrapped tables. Code blocks after tables in lists and expanded details follow their rendered positions after a resize.
+
 ## [0.13.0] - 2026-12-12
 
 Text can now be selected and copied with the mouse or the keyboard, edits are safer when another program changes the file, and scripts get a versioned JSON contract. Two opt-in settings keep your place in a document and a recovery copy of unsaved table edits. Query selectors no longer see links in front matter, which is under Changed.

@@ -23,7 +23,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, HighlightSpacing, List, ListItem, Paragraph, Scrollbar,
     ScrollbarOrientation, ScrollbarState,
 };
-use table::{render_table, render_table_grid};
+use table::{TableContent, render_table, render_table_grid};
 use util::detect_checkbox_in_text;
 
 /// The narrowest the outline is drawn, and the narrowest the content beside
@@ -2119,6 +2119,7 @@ fn render_markdown_with_blocks(
                         let offset = match nested_block {
                             ContentBlock::Code { .. } => Some(CODE_BLOCK_OFFSET),
                             ContentBlock::Table { .. } => Some(TABLE_OFFSET),
+                            ContentBlock::Image { .. } => Some(IMAGE_OFFSET),
                             _ => None,
                         };
                         if let Some(offset) = offset {
@@ -2250,9 +2251,10 @@ fn render_markdown_with_blocks(
             }
             ContentBlock::Table {
                 headers,
+                header_inline,
                 alignments,
                 rows,
-                ..
+                row_inline,
             } => {
                 // Get selected cell position if in table navigation mode
                 let (in_table_mode, selected_cell) = if is_block_selected {
@@ -2271,9 +2273,8 @@ fn render_markdown_with_blocks(
 
                 // Use available_width for smart table collapsing
                 let (table_lines, grid) = render_table_grid(
-                    headers,
+                    TableContent::new(headers, header_inline, rows, row_inline),
                     alignments,
-                    rows,
                     theme,
                     is_block_selected,
                     in_table_mode,
@@ -2392,9 +2393,10 @@ fn render_markdown_with_blocks(
                         // Handle tables specially to preserve interactive rendering
                         if let ContentBlock::Table {
                             headers: nested_headers,
+                            header_inline: nested_header_inline,
                             alignments: nested_alignments,
                             rows: nested_rows,
-                            ..
+                            row_inline: nested_row_inline,
                         } = nested_block
                         {
                             // Check if this specific table is selected and in table mode
@@ -2422,9 +2424,13 @@ fn render_markdown_with_blocks(
                             // Reduce available width by indent (2 spaces)
                             let nested_width = available_width.map(|w| w.saturating_sub(2));
                             let (table_lines, mut grid) = render_table_grid(
-                                nested_headers,
+                                TableContent::new(
+                                    nested_headers,
+                                    nested_header_inline,
+                                    nested_rows,
+                                    nested_row_inline,
+                                ),
                                 nested_alignments,
-                                nested_rows,
                                 theme,
                                 is_this_table_selected,
                                 in_table_mode,
@@ -2962,15 +2968,15 @@ fn render_block_to_lines(
         }
         ContentBlock::Table {
             headers,
+            header_inline,
             alignments,
             rows,
-            ..
+            row_inline,
         } => {
             // Render table (non-interactive, no selection)
             let table_lines = render_table(
-                headers,
+                TableContent::new(headers, header_inline, rows, row_inline),
                 alignments,
-                rows,
                 theme,
                 false,
                 false,
@@ -4418,5 +4424,95 @@ mod screen_tests {
         let screen = draw(&mut app, 80, 20).join("\n");
         assert_eq!(app.doc_search.matches.len(), 1);
         assert!(screen.contains("needle"), "{screen}");
+    }
+
+    #[test]
+    fn semantic_table_links_are_drawn_as_labels() {
+        for label in ["less", "`less`"] {
+            // Arrange
+            let mut app = app_with(&format!(
+                "# T\n\n| Tool |\n|---|\n| [{label}](https://example.com/less) |\n"
+            ));
+
+            // Act
+            let screen = draw(&mut app, 100, 20).join("\n");
+
+            // Assert
+            assert!(screen.contains("│ less │"), "{screen}");
+            assert!(!screen.contains("https://"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_wrapped_table_selection_covers_its_bottom_border() {
+        // Arrange
+        let mut app = app_with(
+            "# T\n\n| Feature | Description |\n|---|---|\n| Interactive exploration | Navigate and edit tables without leaving the terminal |\n",
+        );
+        draw(&mut app, 100, 30);
+        app.enter_interactive_mode();
+
+        // Act
+        draw(&mut app, 50, 30);
+
+        // Assert
+        let (start, end) = app.current_element_rows().expect("selected table rows");
+        let selected: String = app.content_view.rows[start..end]
+            .iter()
+            .flat_map(|line| &line.spans)
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(
+            selected.contains('└'),
+            "selection ended inside the table: {selected}"
+        );
+    }
+
+    #[test]
+    fn a_nested_selection_after_a_wrapped_table_tracks_the_rendered_rows() {
+        for container in ["details", "list"] {
+            for width in [50, 90] {
+                // Arrange
+                let body = "| Feature | Description |\n|---|---|\n| Interactive exploration | Navigate and edit tables without leaving the terminal |\n\n```text\nafter_table\n```\n";
+                let md = if container == "details" {
+                    format!("# T\n\n<details><summary>More</summary>\n\n{body}\n</details>\n")
+                } else {
+                    format!(
+                        "# T\n\n- Item\n\n{}",
+                        body.lines()
+                            .map(|line| format!("  {line}\n"))
+                            .collect::<String>()
+                    )
+                };
+                let mut app = app_with(&md);
+                draw(&mut app, 120, 30);
+                app.enter_interactive_mode();
+                if container == "details" {
+                    app.activate_interactive_element().expect("expand details");
+                }
+                app.interactive_state.current_index =
+                    app.interactive_state.elements.iter().rposition(|element| {
+                        matches!(
+                            element.element_type,
+                            crate::tui::interactive::ElementType::CodeBlock { .. }
+                        )
+                    });
+
+                // Act
+                draw(&mut app, width, 30);
+
+                // Assert
+                let (start, end) = app.current_element_rows().expect("selected code rows");
+                let selected: String = app.content_view.rows[start..end]
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                assert!(
+                    selected.contains("after_table"),
+                    "{container} at {width}: {selected}"
+                );
+            }
+        }
     }
 }

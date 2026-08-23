@@ -726,6 +726,32 @@ fn grapheme_width(grapheme: &str) -> usize {
     }
 }
 
+/// How many terminal cells `line` occupies as ratatui draws it.
+pub(super) fn styled_line_width(line: &Line<'_>) -> usize {
+    let mut column = 0;
+    for span in &line.spans {
+        for grapheme in span.content.graphemes(true) {
+            if grapheme == "\t" {
+                column += TAB_WIDTH - column % TAB_WIDTH;
+            } else {
+                column += grapheme_width(grapheme);
+            }
+        }
+    }
+    column
+}
+
+/// Word-wrap one styled line to `width` columns for embedded callers such as
+/// table cells.
+pub(super) fn wrap_styled_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    let width = u16::try_from(width).unwrap_or(u16::MAX);
+    wrap_line(line, width, &[])
+        .0
+        .into_iter()
+        .map(|(line, ..)| line)
+        .collect()
+}
+
 /// Columns between tab stops.
 const TAB_WIDTH: usize = 4;
 

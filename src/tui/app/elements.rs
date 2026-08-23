@@ -151,6 +151,9 @@ impl App {
         &self,
         element: &crate::tui::interactive::InteractiveElement,
     ) -> Option<(usize, usize)> {
+        if let Some(rows) = self.content_view.rows_of(element.id) {
+            return Some(rows);
+        }
         let counted = *self
             .interactive_state
             .block_lines

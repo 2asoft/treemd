@@ -2,12 +2,11 @@
 //!
 //! Pure functions for layout calculations, text parsing, and formatting.
 
-use crate::parser::output::Alignment;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 const HALFWIDTH_KATAKANA_VOICED_SOUND_MARK: char = '\u{FF9E}';
 const HALFWIDTH_KATAKANA_SEMI_VOICED_SOUND_MARK: char = '\u{FF9F}';
@@ -30,17 +29,6 @@ pub fn terminal_width(text: &str) -> usize {
                 )
             })
             .count()
-}
-
-fn terminal_char_width(c: char) -> usize {
-    if matches!(
-        c,
-        HALFWIDTH_KATAKANA_VOICED_SOUND_MARK | HALFWIDTH_KATAKANA_SEMI_VOICED_SOUND_MARK
-    ) {
-        1
-    } else {
-        c.width().unwrap_or(1)
-    }
 }
 
 /// The end of `text` that fits in `max_width` terminal columns, behind a
@@ -159,81 +147,6 @@ pub fn detect_checkbox_in_text(text: &str) -> (bool, bool, &str) {
 
     // Not a task list item
     (false, false, text)
-}
-
-/// Align text within a fixed width using Unicode-aware width calculations.
-///
-/// Handles left, center, right, and none (defaults to left) alignments.
-/// If text is longer than width, it will be truncated with ellipsis.
-///
-/// # Arguments
-/// * `text` - The text to align
-/// * `width` - The total width to align within (including padding)
-/// * `alignment` - The alignment direction
-///
-/// # Returns
-/// A string padded to the specified width with appropriate alignment.
-pub fn align_text(text: &str, width: usize, alignment: &Alignment) -> String {
-    // Use Unicode display width instead of character/byte length
-    let text_width = terminal_width(text);
-
-    // If text is longer than width, truncate it
-    if text_width >= width {
-        // Use single ellipsis character (…) which is 1 display width
-        // Much more space-efficient than "..." (3 chars)
-        if width > 3 {
-            // Truncate with ellipsis: " text… " or "text…" depending on space
-            let available = width.saturating_sub(2); // 1 for padding, 1 for ellipsis
-            let mut truncated = String::new();
-            let mut current_width = 0;
-            for c in text.chars() {
-                let char_width = terminal_char_width(c);
-                if current_width + char_width > available {
-                    break;
-                }
-                truncated.push(c);
-                current_width += char_width;
-            }
-            // Pad to fill remaining space
-            let remaining = width.saturating_sub(current_width + 2); // +2 for " " and "…"
-            return format!(" {}…{}", truncated, " ".repeat(remaining));
-        }
-        // Very narrow: just show what fits
-        let mut truncated = String::new();
-        let mut current_width = 0;
-        for c in text.chars() {
-            let char_width = terminal_char_width(c);
-            if current_width + char_width > width {
-                break;
-            }
-            truncated.push(c);
-            current_width += char_width;
-        }
-        return truncated;
-    }
-
-    // Width includes padding we added earlier
-    let content_width = width;
-
-    match alignment {
-        Alignment::Left | Alignment::None => {
-            // Left-aligned: " text     "
-            let right_padding = content_width.saturating_sub(text_width + 1);
-            format!(" {}{}", text, " ".repeat(right_padding))
-        }
-        Alignment::Center => {
-            // Center-aligned: "  text   "
-            let total_padding = content_width.saturating_sub(text_width);
-            let left_pad = total_padding / 2;
-            let right_pad = total_padding - left_pad;
-            format!("{}{}{}", " ".repeat(left_pad), text, " ".repeat(right_pad))
-        }
-        Alignment::Right => {
-            // Right-aligned: "     text "
-            let left_padding = content_width.saturating_sub(text_width + 1);
-            format!("{}{} ", " ".repeat(left_padding), text)
-        }
-    }
 }
 
 /// Byte ranges of every case-insensitive match of `query` in `text`, as
@@ -813,90 +726,6 @@ pub fn strip_latex_aggressive(content: &str) -> String {
     backslash_line.replace_all(content, "").to_string()
 }
 
-/// Wrap text to a specific width, preserving word boundaries when possible.
-///
-/// Uses unicode-width for accurate terminal display measurement.
-///
-/// # Arguments
-/// * `text` - The text to wrap
-/// * `width` - The maximum width per line
-///
-/// # Returns
-/// A vector of lines
-pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    if width == 0 {
-        return vec![text.to_string()];
-    }
-
-    let mut lines = Vec::new();
-    let mut current_line = String::new();
-    let mut current_width = 0;
-
-    for word in text.split_whitespace() {
-        let word_width = terminal_width(word);
-
-        // If word itself is wider than limit, we must break it
-        if word_width > width {
-            // Push whatever we have so far
-            if !current_line.is_empty() {
-                lines.push(std::mem::take(&mut current_line));
-                current_width = 0;
-            }
-
-            let mut remaining = word;
-            while !remaining.is_empty() {
-                let mut chunk = String::new();
-                let mut chunk_width = 0;
-                for c in remaining.chars() {
-                    let c_width = terminal_char_width(c);
-                    if chunk_width + c_width > width {
-                        break;
-                    }
-                    chunk.push(c);
-                    chunk_width += c_width;
-                }
-                if chunk.is_empty() {
-                    break;
-                }
-                let chunk_len = chunk.len();
-                lines.push(chunk);
-                remaining = &remaining[chunk_len..];
-            }
-            continue;
-        }
-
-        // Check if word fits on current line (plus a space)
-        let space_needed = if current_line.is_empty() { 0 } else { 1 };
-        if current_width + space_needed + word_width <= width {
-            if space_needed > 0 {
-                current_line.push(' ');
-                current_width += 1;
-            }
-            current_line.push_str(word);
-            current_width += word_width;
-        } else {
-            // Doesn't fit, start new line
-            lines.push(std::mem::take(&mut current_line));
-            current_line = word.to_string();
-            current_width = word_width;
-        }
-    }
-
-    if !current_line.is_empty() {
-        lines.push(current_line);
-    }
-
-    if lines.is_empty() {
-        lines.push(if text.trim().is_empty() && !text.is_empty() {
-            text.to_string()
-        } else {
-            String::new()
-        });
-    }
-
-    lines
-}
-
 /// Apply content filters based on configuration.
 ///
 /// Strips frontmatter and/or LaTeX based on the provided flags.
@@ -1386,79 +1215,11 @@ mod tests {
         }
     }
 
-    mod align_text_tests {
-        use super::*;
-
-        #[test]
-        fn test_halfwidth_katakana_sound_marks_match_terminal_width() {
-            assert_eq!(terminal_width("ｶﾞ"), 2);
-            assert_eq!(terminal_width("ﾊﾟ"), 2);
-            assert_eq!(terminal_width("aﾞ"), 2);
-        }
-
-        #[test]
-        fn test_left_align() {
-            let result = align_text("Hi", 10, &Alignment::Left);
-            assert_eq!(result, " Hi       ");
-            assert_eq!(result.len(), 10);
-        }
-
-        #[test]
-        fn test_right_align() {
-            let result = align_text("Hi", 10, &Alignment::Right);
-            assert_eq!(result, "       Hi ");
-            assert_eq!(result.len(), 10);
-        }
-
-        #[test]
-        fn test_center_align() {
-            let result = align_text("Hi", 10, &Alignment::Center);
-            assert_eq!(result, "    Hi    ");
-            assert_eq!(result.len(), 10);
-        }
-
-        #[test]
-        fn test_none_defaults_to_left() {
-            let result = align_text("Hi", 10, &Alignment::None);
-            assert_eq!(result, " Hi       ");
-        }
-
-        #[test]
-        fn test_truncation_when_too_long() {
-            let result = align_text("This is a very long text", 10, &Alignment::Left);
-            // Now uses single ellipsis character (…) instead of three dots
-            assert!(result.contains("…"));
-            // Should be truncated with ellipsis
-        }
-
-        #[test]
-        fn test_exact_width() {
-            let result = align_text("Test", 6, &Alignment::Left);
-            assert_eq!(result, " Test ");
-        }
-
-        #[test]
-        fn test_unicode_width() {
-            // Japanese characters are typically 2 columns wide
-            let result = align_text("日本", 10, &Alignment::Left);
-            // "日本" is 4 columns wide (2 chars * 2 width each)
-            // Result should be " 日本     " (1 space + 4 cols + 5 spaces = 10)
-            assert_eq!(terminal_width(&result), 10);
-        }
-
-        #[test]
-        fn test_align_halfwidth_katakana_sound_marks() {
-            let result = align_text("ｶﾞ", 6, &Alignment::Left);
-            assert_eq!(terminal_width(&result), 6);
-        }
-
-        #[test]
-        fn test_center_odd_padding() {
-            // When padding can't be split evenly, extra space goes to right
-            let result = align_text("A", 10, &Alignment::Center);
-            // "A" is 1 wide, 9 spaces to distribute: 4 left, 5 right
-            assert_eq!(result, "    A     ");
-        }
+    #[test]
+    fn test_halfwidth_katakana_sound_marks_match_terminal_width() {
+        assert_eq!(terminal_width("ｶﾞ"), 2);
+        assert_eq!(terminal_width("ﾊﾟ"), 2);
+        assert_eq!(terminal_width("aﾞ"), 2);
     }
 
     mod highlight_search_tests {

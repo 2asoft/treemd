@@ -3,14 +3,75 @@
 //! Handles rendering of markdown tables with proper alignment,
 //! borders, selection highlighting, and cell navigation.
 
-use crate::parser::output::Alignment;
-use crate::tui::content_view::TableGrid;
+use crate::parser::output::{Alignment, InlineElement};
+use crate::tui::content_view::{TableGrid, styled_line_width, wrap_styled_line};
 use crate::tui::theme::Theme;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::tui::ui::format_inline_markdown;
-use crate::tui::ui::util::{align_text, terminal_width, wrap_text};
+use crate::tui::ui::{format_inline_markdown, render_inline_elements};
+
+/// Table source cells and their parsed presentation. Deserialized blocks can
+/// lack presentation metadata, in which case the source is formatted directly.
+#[derive(Clone, Copy)]
+pub(super) struct TableContent<'a> {
+    headers: &'a [String],
+    header_inline: &'a [Vec<InlineElement>],
+    rows: &'a [Vec<String>],
+    row_inline: &'a [Vec<Vec<InlineElement>>],
+}
+
+impl<'a> TableContent<'a> {
+    pub(super) fn new(
+        headers: &'a [String],
+        header_inline: &'a [Vec<InlineElement>],
+        rows: &'a [Vec<String>],
+        row_inline: &'a [Vec<Vec<InlineElement>>],
+    ) -> Self {
+        Self {
+            headers,
+            header_inline,
+            rows,
+            row_inline,
+        }
+    }
+
+    fn header(self) -> Vec<CellContent<'a>> {
+        cell_contents(self.headers, self.header_inline)
+    }
+
+    fn row(self, row: usize) -> Vec<CellContent<'a>> {
+        cell_contents(
+            &self.rows[row],
+            self.row_inline.get(row).map_or(&[], Vec::as_slice),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CellContent<'a> {
+    raw: &'a str,
+    inline: &'a [InlineElement],
+}
+
+impl CellContent<'_> {
+    fn spans(self, theme: &Theme) -> Vec<Span<'static>> {
+        if self.inline.is_empty() {
+            return format_inline_markdown(self.raw, theme);
+        }
+        render_inline_elements(self.inline, theme, None)
+    }
+}
+
+fn cell_contents<'a>(raw: &'a [String], inline: &'a [Vec<InlineElement>]) -> Vec<CellContent<'a>> {
+    raw.iter()
+        .enumerate()
+        .map(|(column, raw)| CellContent {
+            raw,
+            inline: inline.get(column).map_or(&[], Vec::as_slice),
+        })
+        .collect()
+}
 
 /// Context for rendering a table row
 pub struct TableRenderContext<'a> {
@@ -85,80 +146,6 @@ fn fit_columns_to_budget(col_widths: &mut [usize], budget: usize) {
     }
 }
 
-/// How wide a cell's text is on screen. Inline code is drawn without its
-/// backticks, so they take no room.
-fn cell_width(cell: &str) -> usize {
-    if cell.contains('`') {
-        terminal_width(&cell.replace('`', ""))
-    } else {
-        terminal_width(cell)
-    }
-}
-
-/// Wrap a cell's text to `width` columns, as it is drawn.
-///
-/// The backticks around inline code are not drawn, so they take no room. A
-/// column is as wide as its widest cell without them, and wrapping measured
-/// them, so the widest code cell of every column wrapped: `--verbose` came
-/// out as `--verbos` and `e`, each line holding one backtick and so neither
-/// styled. A code span that does have to break is closed on one line and
-/// opened again on the next, so each line styles on its own.
-fn wrap_cell(cell: &str, width: usize) -> Vec<String> {
-    if !cell.contains('`') || width == 0 {
-        return wrap_text(cell, width);
-    }
-
-    let mut lines: Vec<String> = Vec::new();
-    let mut line = String::new();
-    let mut used = 0;
-    for word in cell.split_whitespace() {
-        let word_width = cell_width(word);
-        let gap = usize::from(!line.is_empty());
-        if word_width <= width && used + gap + word_width <= width {
-            if gap > 0 {
-                line.push(' ');
-            }
-            line.push_str(word);
-            used += gap + word_width;
-            continue;
-        }
-        if !line.is_empty() {
-            lines.push(std::mem::take(&mut line));
-            used = 0;
-        }
-        // A word wider than the column breaks where the column ends.
-        for c in word.chars() {
-            let c_width = if c == '`' {
-                0
-            } else {
-                terminal_width(c.encode_utf8(&mut [0; 4]))
-            };
-            if used + c_width > width && used > 0 {
-                lines.push(std::mem::take(&mut line));
-                used = 0;
-            }
-            line.push(c);
-            used += c_width;
-        }
-    }
-    if !line.is_empty() || lines.is_empty() {
-        lines.push(line);
-    }
-
-    // Close the code span a break falls in, and open it again after.
-    let mut in_code = false;
-    for line in &mut lines {
-        if in_code {
-            line.insert(0, '`');
-        }
-        in_code = line.matches('`').count() % 2 == 1;
-        if in_code {
-            line.push('`');
-        }
-    }
-    lines
-}
-
 /// Each column's natural width: its widest cell, header included.
 ///
 /// A column was sized at 70% of its average cell and 30% of its widest, to
@@ -166,36 +153,34 @@ fn wrap_cell(cell: &str, width: usize) -> Vec<String> {
 /// column of `Next` and `Previous` with the pane half empty. That only
 /// matters when the table does not fit, and [`fit_columns_to_budget`] then
 /// takes the space from the widest columns first.
-fn calculate_column_widths(headers: &[String], rows: &[Vec<String>]) -> Vec<usize> {
-    headers
+fn calculate_column_widths(table: TableContent<'_>, theme: &Theme) -> Vec<usize> {
+    let mut widths: Vec<_> = table
+        .header()
         .iter()
-        .enumerate()
-        .map(|(i, header)| {
-            rows.iter()
-                .filter_map(|row| row.get(i))
-                .map(|cell| cell_width(cell))
-                .fold(cell_width(header), usize::max)
-                .max(1)
-        })
-        .collect()
+        .map(|cell| styled_line_width(&Line::from(cell.spans(theme))).max(1))
+        .collect();
+    for row in 0..table.rows.len() {
+        for (width, cell) in widths.iter_mut().zip(table.row(row)) {
+            *width = (*width).max(styled_line_width(&Line::from(cell.spans(theme))));
+        }
+    }
+    widths
 }
 
 /// Render a complete table with headers, alignments, and rows
 ///
 /// # Arguments
-/// * `headers` - Column headers
+/// * `table` - Source cells and parsed inline content
 /// * `alignments` - Column alignments
-/// * `rows` - Data rows
 /// * `theme` - Color theme
 /// * `is_selected` - Whether the table element is selected
 /// * `in_table_mode` - Whether we're in table cell navigation mode
 /// * `selected_cell` - Currently selected cell (row, col) if in table mode
 /// * `available_width` - Optional maximum width to constrain table to
 #[allow(clippy::too_many_arguments)]
-pub fn render_table(
-    headers: &[String],
+pub(super) fn render_table(
+    table: TableContent<'_>,
     alignments: &[Alignment],
-    rows: &[Vec<String>],
     theme: &Theme,
     is_selected: bool,
     in_table_mode: bool,
@@ -203,9 +188,8 @@ pub fn render_table(
     available_width: Option<u16>,
 ) -> Vec<Line<'static>> {
     render_table_grid(
-        headers,
+        table,
         alignments,
-        rows,
         theme,
         is_selected,
         in_table_mode,
@@ -218,10 +202,9 @@ pub fn render_table(
 /// [`render_table`], also returning where each cell was drawn: the lines
 /// of each row, the header first, and the columns of each cell.
 #[allow(clippy::too_many_arguments)]
-pub fn render_table_grid(
-    headers: &[String],
+pub(super) fn render_table_grid(
+    table: TableContent<'_>,
     alignments: &[Alignment],
-    rows: &[Vec<String>],
     theme: &Theme,
     is_selected: bool,
     in_table_mode: bool,
@@ -231,14 +214,14 @@ pub fn render_table_grid(
     let mut lines = Vec::new();
     let mut grid = TableGrid::default();
 
-    if headers.is_empty() {
+    if table.headers.is_empty() {
         return (lines, grid);
     }
 
-    let col_count = headers.len();
+    let col_count = table.headers.len();
 
-    // Calculate column widths using content-weighted approach
-    let mut col_widths = calculate_column_widths(headers, rows);
+    // Measure the same visible spans that the rows render.
+    let mut col_widths = calculate_column_widths(table, theme);
 
     // One space each side. `render_table_row` always reserves this much when it
     // wraps cell text, so it has to stay inside the width for the whole of the
@@ -290,7 +273,7 @@ pub fn render_table_grid(
 
     // Header row (row 0)
     let header_lines = render_table_row(
-        headers,
+        &table.header(),
         &col_widths,
         alignments,
         &TableRenderContext {
@@ -326,10 +309,10 @@ pub fn render_table_grid(
     lines.push(Line::from(separator_spans));
 
     // Data rows
-    for (row_idx, row) in rows.iter().enumerate() {
+    for row_idx in 0..table.rows.len() {
         let data_row = row_idx + 1; // +1 because row 0 is header
         let row_lines = render_table_row(
-            row,
+            &table.row(row_idx),
             &col_widths,
             alignments,
             &TableRenderContext {
@@ -375,14 +358,14 @@ pub fn render_table_grid(
 /// * `col_widths` - Pre-calculated column widths
 /// * `alignments` - Column alignments
 /// * `ctx` - Rendering context with theme and selection state
-pub fn render_table_row(
-    cells: &[String],
+fn render_table_row(
+    cells: &[CellContent<'_>],
     col_widths: &[usize],
     alignments: &[Alignment],
     ctx: &TableRenderContext,
 ) -> Vec<Line<'static>> {
-    // 1. Wrap each cell into multiple lines
-    let mut wrapped_cells: Vec<Vec<String>> = Vec::new();
+    // 1. Wrap each cell into multiple styled lines
+    let mut wrapped_cells: Vec<Vec<Line<'static>>> = Vec::new();
     let mut max_lines = 1;
 
     // A row is drawn with exactly the table's columns. The parser already
@@ -393,9 +376,9 @@ pub fn render_table_row(
         // Column widths carry `CELL_PADDING`, so the text gets what is left.
         let content_width = width.saturating_sub(CELL_PADDING);
         let wrapped = if content_width > 0 {
-            wrap_cell(cell, content_width)
+            wrap_styled_line(Line::from(cell.spans(ctx.theme)), content_width)
         } else {
-            vec![String::new()]
+            vec![Line::default()]
         };
         max_lines = max_lines.max(wrapped.len());
         wrapped_cells.push(wrapped);
@@ -431,8 +414,8 @@ pub fn render_table_row(
             let width = col_widths.get(i).copied().unwrap_or(10);
             let alignment = alignments.get(i).unwrap_or(&Alignment::Left);
 
-            // Get the text for this specific line of the cell, or empty string
-            let line_text = wrapped_cell.get(line_idx).cloned().unwrap_or_default();
+            // Get the styled spans for this specific line of the cell, or empty line
+            let cell_line = wrapped_cell.get(line_idx).cloned().unwrap_or_default();
 
             // Determine if this specific cell is selected
             let is_selected = ctx.selected_cell == Some((ctx.row_num, i));
@@ -447,49 +430,26 @@ pub fn render_table_row(
                 ctx.theme.text_style()
             };
 
-            if !is_selected && line_text.contains('`') {
-                // Render inline code spans with theme styling
-                let formatted = format_inline_markdown(&line_text, ctx.theme);
-                let rendered_width: usize =
-                    formatted.iter().map(|s| terminal_width(&s.content)).sum();
-                // The same one-space margin `align_text` gives a plain cell;
-                // without it a code cell sat against the left border.
-                let padding_total = width.saturating_sub(rendered_width);
-                let (lead, trail) = match alignment {
-                    Alignment::Right => (padding_total.saturating_sub(1), padding_total.min(1)),
-                    Alignment::Center => {
-                        let half = padding_total / 2;
-                        (half, padding_total - half)
-                    }
-                    _ => (padding_total.min(1), padding_total.saturating_sub(1)),
-                };
-                if lead > 0 {
-                    spans.push(Span::styled(" ".repeat(lead), style));
-                }
-                for span in formatted {
-                    // Plain text spans: apply row/header style; styled spans (code etc.) keep their style
-                    let effective_style =
-                        if span.style == Style::default() || span.style == ctx.theme.text_style() {
-                            style
-                        } else {
-                            span.style
-                        };
-                    spans.push(Span::styled(span.content.into_owned(), effective_style));
-                }
-                if trail > 0 {
-                    spans.push(Span::styled(" ".repeat(trail), style));
-                }
-            } else {
-                // A selected cell is drawn in one style, its code without
-                // the backticks it was measured without.
-                let shown = if is_selected {
-                    line_text.replace('`', "")
+            // Every cell keeps one space on each side, including styled cells.
+            let padding_total = width.saturating_sub(styled_line_width(&cell_line));
+            let (lead, trail) = match alignment {
+                Alignment::Right => (padding_total.saturating_sub(1), padding_total.min(1)),
+                Alignment::Center => (padding_total / 2, padding_total - padding_total / 2),
+                _ => (padding_total.min(1), padding_total.saturating_sub(1)),
+            };
+            spans.push(Span::styled(" ".repeat(lead), style));
+            for span in cell_line.spans {
+                // Plain text inherits the row/header style; inline styles survive wrapping.
+                let effective_style = if is_selected {
+                    span.style.patch(style)
+                } else if span.style == Style::default() || span.style == ctx.theme.text_style() {
+                    style
                 } else {
-                    line_text
+                    style.patch(span.style)
                 };
-                let cell_text = align_text(&shown, width, alignment);
-                spans.push(Span::styled(cell_text, style));
+                spans.push(Span::styled(span.content.into_owned(), effective_style));
             }
+            spans.push(Span::styled(" ".repeat(trail), style));
             spans.push(Span::styled(
                 "│",
                 Style::default().fg(ctx.theme.table_border),
@@ -505,6 +465,40 @@ pub fn render_table_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::ThemeName;
+    use crate::tui::ui::util::terminal_width;
+
+    // Existing layout fixtures use source cells without parser metadata.
+    #[allow(clippy::too_many_arguments)]
+    fn render_table(
+        headers: &[String],
+        alignments: &[Alignment],
+        rows: &[Vec<String>],
+        theme: &Theme,
+        is_selected: bool,
+        in_table_mode: bool,
+        selected_cell: Option<(usize, usize)>,
+        available_width: Option<u16>,
+    ) -> Vec<Line<'static>> {
+        super::render_table(
+            TableContent::new(headers, &[], rows, &[]),
+            alignments,
+            theme,
+            is_selected,
+            in_table_mode,
+            selected_cell,
+            available_width,
+        )
+    }
+
+    fn render_table_row(
+        cells: &[String],
+        col_widths: &[usize],
+        alignments: &[Alignment],
+        ctx: &TableRenderContext,
+    ) -> Vec<Line<'static>> {
+        super::render_table_row(&cell_contents(cells, &[]), col_widths, alignments, ctx)
+    }
 
     /// The widest code cell of a column is exactly as wide as the column
     /// once its backticks are not counted, and was wrapped all the same.
@@ -540,25 +534,127 @@ mod tests {
         assert!(row.contains(" --verbose "), "{row}");
     }
 
-    /// A code span that has to break is closed and opened again, so each
-    /// line is styled as code on its own.
+    /// A code span that has to break keeps its inline code style on each
+    /// wrapped line.
     #[test]
     fn a_code_span_that_breaks_is_code_on_each_line() {
-        assert_eq!(
-            wrap_cell("`cargo build --release`", 12),
-            ["`cargo build`", "`--release`"]
-        );
-        assert_eq!(
-            wrap_cell("run `abcdefghij` now", 4),
-            ["run", "`abcd`", "`efgh`", "`ij`", "now"]
-        );
-        assert_eq!(wrap_cell("`a` and `b`", 20), ["`a` and `b`"]);
-        assert_eq!(
-            wrap_cell("plain words here", 6),
-            wrap_text("plain words here", 6)
-        );
+        let theme = test_theme();
+        let headers = vec!["Command".to_string()];
+        let rows = vec![vec!["`cargo build --release`".to_string()]];
+        let lines = render_table(&headers, &[], &rows, &theme, false, false, None, Some(16));
+        let drawn: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(drawn[3..5], ["│ cargo build  │", "│ --release    │"]);
+        for line in &lines[3..5] {
+            let code = line
+                .spans
+                .iter()
+                .find(|span| span.content.contains("cargo") || span.content.contains("--release"))
+                .expect("code span");
+            assert_eq!(code.style.fg, Some(theme.inline_code_fg));
+        }
     }
-    use crate::tui::theme::ThemeName;
+
+    #[test]
+    fn semantic_cell_styles_survive_wrapping() {
+        // Arrange
+        let blocks = crate::parser::content::parse_content(
+            "| Tool |\n|---|\n| [long label](https://example.com/destination) |",
+            0,
+        );
+        let crate::parser::output::Block::Table {
+            headers,
+            header_inline,
+            rows,
+            row_inline,
+            alignments,
+        } = &blocks[0]
+        else {
+            panic!("expected a table");
+        };
+        let table = TableContent::new(headers, header_inline, rows, row_inline);
+
+        // Act
+        let lines = super::render_table(
+            table,
+            alignments,
+            &test_theme(),
+            false,
+            false,
+            None,
+            Some(9),
+        );
+
+        // Assert
+        let drawn: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(drawn[3..5], ["│ long  │", "│ label │"]);
+        for line in &lines[3..5] {
+            let label = line
+                .spans
+                .iter()
+                .find(|span| span.content.chars().any(char::is_alphabetic))
+                .expect("link label span");
+            assert!(label.style.add_modifier.contains(Modifier::UNDERLINED));
+            assert_eq!(label.style.fg, Some(test_theme().link_fg));
+        }
+    }
+
+    #[test]
+    fn selecting_a_semantic_cell_keeps_the_same_visible_label() {
+        // Arrange
+        let blocks = crate::parser::content::parse_content(
+            "| Tool |\n|---|\n| [less](https://example.com/destination) |",
+            0,
+        );
+        let crate::parser::output::Block::Table {
+            headers,
+            header_inline,
+            rows,
+            row_inline,
+            alignments,
+        } = &blocks[0]
+        else {
+            panic!("expected a table");
+        };
+        let table = TableContent::new(headers, header_inline, rows, row_inline);
+        let theme = test_theme();
+
+        // Act
+        let lines = super::render_table(
+            table,
+            alignments,
+            &theme,
+            true,
+            true,
+            Some((1, 0)),
+            Some(20),
+        );
+
+        // Assert
+        let row: String = lines[3]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(row, "→ │ less │");
+        let label = lines[3]
+            .spans
+            .iter()
+            .find(|span| span.content == "less")
+            .expect("selected label");
+        assert_eq!(label.style.bg, theme.selected_link_style().bg);
+        assert_eq!(label.style.fg, theme.selected_link_style().fg);
+    }
 
     fn test_theme() -> Theme {
         Theme::from_name(ThemeName::OceanDark)
