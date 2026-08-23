@@ -1583,6 +1583,7 @@ fn extract_blocks(content: &str) -> ExtractedBlocks {
                     headers,
                     rows,
                     alignments,
+                    ..
                 } => {
                     out.tables.push(TableValue {
                         headers: headers.clone(),

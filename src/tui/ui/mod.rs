@@ -2252,6 +2252,7 @@ fn render_markdown_with_blocks(
                 headers,
                 alignments,
                 rows,
+                ..
             } => {
                 // Get selected cell position if in table navigation mode
                 let (in_table_mode, selected_cell) = if is_block_selected {
@@ -2393,6 +2394,7 @@ fn render_markdown_with_blocks(
                             headers: nested_headers,
                             alignments: nested_alignments,
                             rows: nested_rows,
+                            ..
                         } = nested_block
                         {
                             // Check if this specific table is selected and in table mode
@@ -2962,6 +2964,7 @@ fn render_block_to_lines(
             headers,
             alignments,
             rows,
+            ..
         } => {
             // Render table (non-interactive, no selection)
             let table_lines = render_table(

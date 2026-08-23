@@ -128,6 +128,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn table_cells_preserve_semantic_links() {
+        // Arrange
+        let markdown = "| Tool |\n|---|\n| [`less`](https://example.com/less) |";
+
+        // Act
+        let blocks = parse_content(markdown, 0);
+
+        // Assert
+        let Block::Table {
+            rows, row_inline, ..
+        } = &blocks[0]
+        else {
+            panic!("expected a table, got {blocks:?}");
+        };
+        assert_eq!(rows[0][0], "[`less`](https://example.com/less)");
+        assert!(
+            matches!(&row_inline[0][0][0], InlineElement::Link { text, url, .. }
+            if text == "less" && url == "https://example.com/less")
+        );
+    }
+
+    #[test]
     fn test_parse_paragraph() {
         let markdown = "This is a simple paragraph.";
         let blocks = parse_content(markdown, 0);
