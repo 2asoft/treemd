@@ -37,3 +37,6 @@ assets/raw/
 /fuzz/target/
 /fuzz/artifacts/
 /fuzz/corpus/
+
+# Lode session material
+/lode/tmp/
