@@ -385,4 +385,70 @@ mod tests {
         let json = serde_json::to_string(&build_json_output(&doc, None)).unwrap();
         assert!(!json.contains("preamble"), "{json}");
     }
+
+    #[test]
+    fn table_json_output_omits_inline_cell_metadata() -> Result<(), serde_json::Error> {
+        // Arrange
+        let md = "# T\n\n| **Tool** |\n|---|\n| [`less`](https://example.com/less) |\n";
+        let doc = parse_markdown(md);
+        let out = build_json_output(&doc, None);
+        let crate::parser::output::Block::Table {
+            header_inline,
+            row_inline,
+            ..
+        } = &out.document.sections[0].content.blocks[0]
+        else {
+            panic!("expected a table block");
+        };
+        assert!(!header_inline.is_empty());
+        assert!(!row_inline.is_empty());
+
+        // Act
+        let json = serde_json::to_value(&out)?;
+
+        // Assert
+        let block = &json["document"]["sections"][0]["content"]["blocks"][0];
+        assert_eq!(
+            *block,
+            serde_json::json!({
+                "type": "table",
+                "headers": ["Tool"],
+                "alignments": ["none"],
+                "rows": [["[`less`](https://example.com/less)"]],
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deserialized_table_block_has_empty_inline_metadata() -> Result<(), serde_json::Error> {
+        // Arrange
+        let wire = serde_json::json!({
+            "type": "table",
+            "headers": ["Tool"],
+            "alignments": ["none"],
+            "rows": [["[`less`](https://example.com/less)"]],
+        });
+
+        // Act
+        let block: crate::parser::output::Block = serde_json::from_value(wire)?;
+
+        // Assert
+        let crate::parser::output::Block::Table {
+            headers,
+            header_inline,
+            alignments,
+            rows,
+            row_inline,
+        } = block
+        else {
+            panic!("expected a table block, got {block:?}");
+        };
+        assert_eq!(headers, vec!["Tool"]);
+        assert_eq!(alignments, vec![crate::parser::output::Alignment::None]);
+        assert_eq!(rows, vec![vec!["[`less`](https://example.com/less)"]]);
+        assert!(header_inline.is_empty());
+        assert!(row_inline.is_empty());
+        Ok(())
+    }
 }
